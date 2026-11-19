@@ -329,7 +329,7 @@ const KILL_SCORE: u32 = 5;
 enum GameState {
     Playing,
     Won,
-    Last,
+    Lost,
 }
 
 // this will store game information between when frames are rendered
@@ -388,9 +388,9 @@ impl Game {
             view_radius: 6,
             monsters,
             log: Vec::new(),
-            depth: 1, 
-            kills: 0, 
-            state: GameState::Playing, 
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
             reset: false,
         };
         game.update_view();
@@ -431,6 +431,18 @@ impl Game {
                 // if no monster, process the move
                 self.player.x = dest_x as u16;
                 self.player.y = dest_y as u16;
+            }
+
+            // check for staircase down
+            let idx = self.map.index(self.player.x, self.player.y);
+            if self.map.tiles[idx] == Tile::StairsDown {
+                if self.depth >= MAX_DEPTH {
+                    self.state = GameState::Won;
+                    self.log(String::from("You win!"));
+                } else {
+                    self.log(format!("You descend to depth {}.", self.depth + 1));
+                    self.descend();
+                }
             }
         }
     }
@@ -512,6 +524,7 @@ impl Game {
                     // log death
                     if self.player.hp <= 0 {
                         self.log(String::from("You die."));
+                        self.state = GameState::Lost;
                     }
                 }
                 continue;
@@ -558,7 +571,44 @@ impl Game {
         (self.depth - 1) * DEPTH_SCORE + self.kills * KILL_SCORE
     }
 
-    // 
+    // handle descent to new depth (reload the game and all components)
+    fn descend(&mut self) {
+        // set up new dungeon and add monsters to it
+        let (map, (player_x, player_y), centers) =
+            Map::new_dungeon(self.map.width, self.map.height, None);
+        let mut monsters: Vec<Monster> = Vec::new();
+        for (i, &(x, y)) in centers.iter().skip(1).enumerate() {
+            monsters.push(Monster {
+                glyph: MONSTER_GLYPHS[i % MONSTER_GLYPHS.len()],
+                x,
+                y,
+                hp: MONSTER_MAX_HP,
+            });
+        }
+
+        // swap in new dungeown and set player start spot
+        self.map = map;
+        self.player.x = player_x;
+        self.player.y = player_y;
+        self.monsters = monsters;
+
+        // reset fov and sight
+        self.visible = vec![false; self.map.tiles.len()];
+        self.explored = vec![false; self.map.tiles.len()];
+        self.update_view();
+
+        // update depth
+        self.depth += 1;
+    }
+
+    // game over headline showing a message and the final score
+    fn end_message(&self) -> String {
+        if self.state == GameState::Lost {
+            format!("You died. Score {}", self.score())
+        } else {
+            format!("You won. Score {}", self.score())
+        }
+    }
 }
 
 // this draws a frame of the rendering
@@ -665,11 +715,13 @@ fn draw(frame: &mut Frame, game: &Game) {
 // main game loop: will redraw and wait up to 50ms for a key press or Esc to quit
 fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
     let mut game = Game::new();
-    while !game.exit && game.player.hp > 0 {
+    while !game.exit {
         terminal.draw(|frame| draw(frame, &game))?;
         game.handle_events()?;
-        game.move_monsters();
-        game.update_view();
+        if game.state == GameState::Playing {
+            game.move_monsters();
+            game.update_view();
+        }
     }
     Ok(())
 }
@@ -693,13 +745,21 @@ mod tests {
     fn player_moves_right() {
         let mut game = Game {
             map: Map::new_room(),
-            player: Player { x: 1, y: 2, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 1,
+                y: 2,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
             view_radius: 6,
             monsters: Vec::new(),
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
         game.move_player(Direction::Right);
         assert_eq!(game.player.x, 2);
@@ -711,13 +771,21 @@ mod tests {
     fn wall_blocks_player() {
         let mut game = Game {
             map: Map::new_room(),
-            player: Player { x: 1, y: 2, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 1,
+                y: 2,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
             view_radius: 6,
             monsters: Vec::new(),
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
 
         game.move_player(Direction::Left);
@@ -917,13 +985,21 @@ mod tests {
         let (map, (px, py), _centers) = Map::new_dungeon(40, 20, Some(42));
         let mut game = Game {
             map,
-            player: Player { x: px, y: py, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: px,
+                y: py,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
             view_radius: 6,
             monsters: Vec::new(),
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
         game.update_view();
 
@@ -943,13 +1019,21 @@ mod tests {
         let (map, (px, py), _centers) = Map::new_dungeon(40, 20, Some(42));
         let mut game = Game {
             map,
-            player: Player { x: 1, y: 2, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 1,
+                y: 2,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
             view_radius: 6,
             monsters: Vec::new(),
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
         let seen_before = game.visible.clone();
 
@@ -974,7 +1058,11 @@ mod tests {
     fn blind_monster_stands_still() {
         let mut game = Game {
             map: Map::new_room(),
-            player: Player { x: 2, y: 3, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 2,
+                y: 3,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
@@ -986,6 +1074,10 @@ mod tests {
                 hp: MONSTER_MAX_HP,
             }],
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
         let idx = game.map.index(6, 3);
         game.map.tiles[idx] = Tile::Wall;
@@ -1001,7 +1093,11 @@ mod tests {
     fn monster_closes_one_tile_per_turn() {
         let mut game = Game {
             map: Map::new_room(),
-            player: Player { x: 5, y: 10, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 5,
+                y: 10,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
@@ -1013,6 +1109,10 @@ mod tests {
                 hp: MONSTER_MAX_HP,
             }],
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
 
         game.move_monsters();
@@ -1029,7 +1129,11 @@ mod tests {
     fn monster_never_shares_a_tile() {
         let mut game = Game {
             map: Map::new_room(),
-            player: Player { x: 2, y: 3, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 2,
+                y: 3,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 800],
             explored: vec![false; 800],
@@ -1049,6 +1153,10 @@ mod tests {
                 },
             ],
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
 
         game.move_monsters();
@@ -1088,13 +1196,21 @@ mod tests {
                 .collect();
             games.push(Game {
                 map,
-                player: Player { x: px, y: py, hp: PLAYER_MAX_HP },
+                player: Player {
+                    x: px,
+                    y: py,
+                    hp: PLAYER_MAX_HP,
+                },
                 exit: false,
                 visible: vec![false; 800],
                 explored: vec![false; 800],
                 view_radius: 6,
                 monsters,
                 log: Vec::new(),
+                depth: 1,
+                kills: 0,
+                state: GameState::Playing,
+                reset: false,
             });
         }
 
@@ -1126,7 +1242,11 @@ mod tests {
         }
         let mut game = Game {
             map,
-            player: Player { x: 6, y: 6, hp: PLAYER_MAX_HP },
+            player: Player {
+                x: 6,
+                y: 6,
+                hp: PLAYER_MAX_HP,
+            },
             exit: false,
             visible: vec![false; 100],
             explored: vec![false; 100],
@@ -1138,6 +1258,10 @@ mod tests {
                 hp: MONSTER_MAX_HP,
             }],
             log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            state: GameState::Playing,
+            reset: false,
         };
 
         game.move_monsters();
