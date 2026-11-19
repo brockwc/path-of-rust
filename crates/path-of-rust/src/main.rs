@@ -453,12 +453,18 @@ impl Game {
             return Ok(());
         }
         if let Event::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Press {
+            if self.state == GameState::Playing {
                 match key.code {
                     KeyCode::Char('w') | KeyCode::Up => self.move_player(Direction::Up),
                     KeyCode::Char('s') | KeyCode::Down => self.move_player(Direction::Down),
                     KeyCode::Char('a') | KeyCode::Left => self.move_player(Direction::Left),
                     KeyCode::Char('d') | KeyCode::Right => self.move_player(Direction::Right),
+                    KeyCode::Char('q') | KeyCode::Esc => self.exit = true,
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char('r') => self.reset = true,
                     KeyCode::Char('q') | KeyCode::Esc => self.exit = true,
                     _ => {}
                 }
@@ -710,6 +716,24 @@ fn draw(frame: &mut Frame, game: &Game) {
             .buffer_mut()
             .set_string(log_area.x, log_area.y + row as u16, msg, Style::new());
     }
+
+    // game over - print the end message and final score and the hint to restart
+    if game.state != GameState::Playing {
+        let overlay = ratatui::prelude::Rect {
+            x: area.width / 4,
+            y: area.height / 2 - 1,
+            width: area.width / 2,
+            height: 3,
+        };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}\npress r to restart, q to quit", 
+                game.end_message()
+            ))
+            .centered(),
+            overlay,
+        );
+    }
 }
 
 // main game loop: will redraw and wait up to 50ms for a key press or Esc to quit
@@ -721,6 +745,9 @@ fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         if game.state == GameState::Playing {
             game.move_monsters();
             game.update_view();
+        }
+        if game.reset {
+            game = Game::new();
         }
     }
     Ok(())
