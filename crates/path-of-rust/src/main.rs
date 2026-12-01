@@ -66,6 +66,9 @@ struct Map {
     tiles: Vec<Tile>,
 }
 
+// a list of (x, y) board positions: room centers, potions, etc.
+type Positions = Vec<(u16, u16)>;
+
 impl Map {
     // A 40x20 room: walls around border, floor inside
     #[cfg(test)]
@@ -147,7 +150,7 @@ impl Map {
         width: u16,
         height: u16,
         seed: Option<u64>,
-    ) -> (Self, (u16, u16), Vec<(u16, u16)>) {
+    ) -> (Self, (u16, u16), Positions, Positions) {
         let tiles = vec![Tile::Wall; (width * height) as usize];
         let mut map = Self {
             width,
@@ -208,8 +211,20 @@ impl Map {
             map.tiles[idx] = Tile::StairsDown;
         }
 
+        // scatter potions in rooms after the player's, one tile right of the
+        // room center: center+1 is always interior floor for rooms this size,
+        // and it can never collide with a monster (rooms hold one center each)
+        let mut potions: Vec<(u16, u16)> = Vec::new();
+        let mut pool: Vec<usize> = (1..centers.len()).collect();
+        for _ in 0..POTIONS_PER_FLOOR.min(pool.len()) {
+            let pick = rng.gen_range(0..pool.len());
+            let (cx, cy) = centers[pool[pick]];
+            potions.push((cx + 1, cy));
+            pool.remove(pick);
+        }
+
         let player_start = rooms[0].center();
-        (map, player_start, centers)
+        (map, player_start, centers, potions)
     }
 }
 
@@ -314,6 +329,10 @@ const MONSTER_MAX_HP: i32 = 4;
 const PLAYER_DAMAGE: i32 = 2; // unfair lol
 const MONSTER_DAMAGE: i32 = 1;
 
+// potions spawned on each floor and how much one heals
+const POTIONS_PER_FLOOR: usize = 2;
+const POTION_HEAL: i32 = 4;
+
 // set a cap for the log
 const LOG_CAP: usize = 50;
 
@@ -351,6 +370,8 @@ struct Game {
     depth: u32,
     // monsters killed
     kills: u32,
+    // healing potions lying on the floor as (x, y) positions
+    potions: Vec<(u16, u16)>,
     // playing until won or lost
     state: GameState,
     // set by the r key after a win or a loss (will rebuild the game if you want to play again)
@@ -360,9 +381,14 @@ struct Game {
 impl Game {
     // implement when map tests are in place
     fn new() -> Self {
+        Self::with_seed(None)
+    }
+
+    // same as new() but with a seed so tests can build deterministic dungeons
+    fn with_seed(seed: Option<u64>) -> Self {
         let width: u16 = 80;
         let height: u16 = 20;
-        let (map, (player_x, player_y), centers) = Map::new_dungeon(width, height, None);
+        let (map, (player_x, player_y), centers, potions) = Map::new_dungeon(width, height, seed);
         // add one monster to each room
         let mut monsters: Vec<Monster> = Vec::new();
         // skip the first room and add monsters to the vec
@@ -390,6 +416,7 @@ impl Game {
             log: Vec::new(),
             depth: 1,
             kills: 0,
+            potions,
             state: GameState::Playing,
             reset: false,
         };
@@ -442,6 +469,21 @@ impl Game {
                 } else {
                     self.log(format!("You descend to depth {}.", self.depth + 1));
                     self.descend();
+                }
+            }
+
+            // quaff a potion the player stepped onto, but only when wounded;
+            // at full hp the potion stays put for later
+            if self.player.hp < PLAYER_MAX_HP {
+                if let Some(i) = self
+                    .potions
+                    .iter()
+                    .position(|&(x, y)| (x, y) == (self.player.x, self.player.y))
+                {
+                    self.potions.remove(i);
+                    let healed = POTION_HEAL.min(PLAYER_MAX_HP - self.player.hp);
+                    self.player.hp += healed;
+                    self.log(format!("You quaff a potion and heal {healed}."));
                 }
             }
         }
@@ -581,8 +623,8 @@ impl Game {
 
     // handle descent to new depth (reload the game and all components)
     fn descend(&mut self) {
-        // set up new dungeon and add monsters to it
-        let (map, (player_x, player_y), centers) =
+        // set up new dungeon and add monsters and potions to it
+        let (map, (player_x, player_y), centers, potions) =
             Map::new_dungeon(self.map.width, self.map.height, None);
         let mut monsters: Vec<Monster> = Vec::new();
         for (i, &(x, y)) in centers.iter().skip(1).enumerate() {
@@ -599,6 +641,7 @@ impl Game {
         self.player.x = player_x;
         self.player.y = player_y;
         self.monsters = monsters;
+        self.potions = potions;
 
         // reset fov and sight
         self.visible = vec![false; self.map.tiles.len()];
@@ -636,7 +679,9 @@ fn draw(frame: &mut Frame, game: &Game) {
     // render header
     frame.render_widget(
         Paragraph::new(format!(
-            "Path of Rust - wasd to move, q to quit | monsters {} | visible {} | explored {}",
+            "Path of Rust - wasd to move, q to quit | hp {}/{} | monsters {} | visible {} | explored {}",
+            game.player.hp,
+            PLAYER_MAX_HP,
             game.monsters.len(),
             game.visible.iter().filter(|v| **v).count(),
             game.explored.iter().filter(|v| **v).count(),
@@ -684,6 +729,18 @@ fn draw(frame: &mut Frame, game: &Game) {
                 map_area.y + y,
                 ch.to_string(),
                 Style::new().fg(color),
+            );
+        }
+    }
+
+    // potions show as magenta "!" when in the player's line of sight
+    for &(px, py) in &game.potions {
+        if px < draw_w && py < draw_h && game.visible[game.map.index(px, py)] {
+            frame.buffer_mut().set_string(
+                map_area.x + px,
+                map_area.y + py,
+                "!",
+                Style::new().fg(Color::Magenta),
             );
         }
     }
@@ -789,6 +846,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         game.move_player(Direction::Right);
         assert_eq!(game.player.x, 2);
@@ -815,6 +873,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_player(Direction::Left);
@@ -910,8 +969,8 @@ mod tests {
     // This is the test that makes every other procgen bug reproducible.
     #[test]
     fn seeded_dungeon_is_deterministic() {
-        let (map1, p1, _c1) = Map::new_dungeon(80, 20, Some(42));
-        let (map2, p2, _c2) = Map::new_dungeon(80, 20, Some(42));
+        let (map1, p1, _c1, _po1) = Map::new_dungeon(80, 20, Some(42));
+        let (map2, p2, _c2, _po2) = Map::new_dungeon(80, 20, Some(42));
 
         assert_eq!(map1.tiles, map2.tiles);
         assert_eq!(p1, p2);
@@ -922,7 +981,7 @@ mod tests {
     // new_dungeon(80, 20, None).
     #[test]
     fn player_starts_on_walkable_tile() {
-        let (map, p, _centers) = Map::new_dungeon(80, 20, None);
+        let (map, p, _centers, _potions) = Map::new_dungeon(80, 20, None);
         assert!(map.is_walkable(p.0 as i32, p.1 as i32));
     }
 
@@ -932,7 +991,7 @@ mod tests {
     // rooms and corridors.
     #[test]
     fn multiple_rooms_placed() {
-        let (map, _p, _center) = Map::new_dungeon(80, 20, None);
+        let (map, _p, _center, _potions) = Map::new_dungeon(80, 20, None);
         assert!(map.tiles.len() > 50);
     }
 
@@ -1011,7 +1070,7 @@ mod tests {
     // one. Seeded dungeon keeps the layout reproducible.
     #[test]
     fn visible_implies_explored() {
-        let (map, (px, py), _centers) = Map::new_dungeon(40, 20, Some(42));
+        let (map, (px, py), _centers, _potions) = Map::new_dungeon(40, 20, Some(42));
         let mut game = Game {
             map,
             player: Player {
@@ -1029,6 +1088,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         game.update_view();
 
@@ -1045,7 +1105,7 @@ mod tests {
     // visibility is correct and this test would be wrong.
     #[test]
     fn moving_updates_visibility() {
-        let (map, (px, py), _centers) = Map::new_dungeon(40, 20, Some(42));
+        let (map, (px, py), _centers, _potions) = Map::new_dungeon(40, 20, Some(42));
         let mut game = Game {
             map,
             player: Player {
@@ -1063,6 +1123,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         let seen_before = game.visible.clone();
 
@@ -1107,6 +1168,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         let idx = game.map.index(6, 3);
         game.map.tiles[idx] = Tile::Wall;
@@ -1142,6 +1204,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_monsters();
@@ -1186,6 +1249,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_monsters();
@@ -1211,7 +1275,7 @@ mod tests {
     fn chase_is_deterministic() {
         let mut games = Vec::new();
         for _ in 0..2 {
-            let (map, (px, py), centers) = Map::new_dungeon(40, 20, Some(42));
+            let (map, (px, py), centers, _potions) = Map::new_dungeon(40, 20, Some(42));
             let monsters = centers
                 .iter()
                 .skip(1)
@@ -1238,6 +1302,7 @@ mod tests {
                 log: Vec::new(),
                 depth: 1,
                 kills: 0,
+                potions: Vec::new(),
                 state: GameState::Playing,
                 reset: false,
             });
@@ -1291,6 +1356,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_monsters();
@@ -1326,6 +1392,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_player(Direction::Right);
@@ -1361,6 +1428,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         game.monsters[0].hp = PLAYER_DAMAGE;
 
@@ -1398,6 +1466,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_monsters();
@@ -1428,6 +1497,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         let idx = blind.map.index(8, 10);
         blind.map.tiles[idx] = Tile::Wall;
@@ -1464,6 +1534,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_player(Direction::Right);
@@ -1499,6 +1570,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_player(Direction::Right);
@@ -1530,6 +1602,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         for i in 0..LOG_CAP + 10 {
@@ -1562,6 +1635,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_monsters();
@@ -1577,7 +1651,7 @@ mod tests {
     // centers.last(), so the test stays honest if the seed layout changes.
     #[test]
     fn stairs_appear_on_last_room_center() {
-        let (map, p, centers) = Map::new_dungeon(40, 20, Some(42));
+        let (map, p, centers, _potions) = Map::new_dungeon(40, 20, Some(42));
         let (sx, sy) = *centers.last().unwrap();
 
         let idx = map.index(sx, sy);
@@ -1607,6 +1681,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.descend();
@@ -1639,6 +1714,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         let idx = game.map.index(6, 10);
         game.map.tiles[idx] = Tile::StairsDown;
@@ -1670,6 +1746,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
         let idx = game.map.index(6, 10);
         game.map.tiles[idx] = Tile::StairsDown;
@@ -1707,6 +1784,7 @@ mod tests {
             kills: 0,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         game.move_player(Direction::Right);
@@ -1736,6 +1814,7 @@ mod tests {
             kills: 3,
             state: GameState::Playing,
             reset: false,
+            potions: Vec::new(),
         };
 
         assert_eq!(game.score(), DEPTH_SCORE + 3 * KILL_SCORE);
@@ -1746,5 +1825,192 @@ mod tests {
 
         game.state = GameState::Lost;
         assert!(game.end_message().contains("died"));
+    }
+
+    // -- New: long-play FOV stress ---------------------------------------------
+
+    // Simulate the run loop (move, monster turn, update_view) over thousands of
+    // random steps, restarting on a game end like pressing r does. The visible
+    // set must keep tracking the player: their own tile is always visible and
+    // the set keeps changing as they walk. This guards against the reported
+    // mid-game failure where no new tiles ever become visible.
+    #[test]
+    fn fov_stays_live_across_long_play_and_descents() {
+        // many seeds x many steps: with_seed makes each restart reproducible
+        for seed in 0..40u64 {
+            let mut game = Game::with_seed(Some(seed));
+            let mut rng = StdRng::seed_from_u64(seed ^ 0xdead_beef);
+            let mut prev_visible = game.visible.clone();
+            let mut changes = 0u32;
+            let mut player_moves = 0u32;
+
+            for step in 0..300u64 {
+                let dir = match rng.gen_range(0..4) {
+                    0 => Direction::Up,
+                    1 => Direction::Down,
+                    2 => Direction::Left,
+                    _ => Direction::Right,
+                };
+                let before = (game.player.x, game.player.y);
+                game.move_player(dir);
+                if (game.player.x, game.player.y) != before {
+                    player_moves += 1;
+                }
+
+                if game.state != GameState::Playing {
+                    // run loop restarts via Game::new(); keep the sim going
+                    game = Game::with_seed(Some(seed * 1000 + step));
+                    prev_visible = game.visible.clone();
+                    continue;
+                }
+
+                game.move_monsters();
+                if game.state != GameState::Playing {
+                    game = Game::with_seed(Some(seed * 1000 + step));
+                    prev_visible = game.visible.clone();
+                    continue;
+                }
+
+                game.update_view();
+                let pidx = game.map.index(game.player.x, game.player.y);
+                assert!(
+                    game.visible[pidx],
+                    "seed {seed} step {step}: player tile not visible"
+                );
+                if game.visible != prev_visible {
+                    changes += 1;
+                }
+                prev_visible = game.visible.clone();
+            }
+
+            assert!(
+                player_moves > 50,
+                "seed {seed}: sim barely moved ({player_moves} moves)"
+            );
+            assert!(
+                changes > 50,
+                "seed {seed}: fov stalled, visible set changed only {changes} times over {player_moves} moves"
+            );
+        }
+    }
+
+    // -- New: potions ------------------------------------------------------------
+
+    // Walking onto a potion while wounded quaffs it: hp rises by up to
+    // POTION_HEAL, the potion is consumed, and the log says so.
+    #[test]
+    fn stepping_on_potion_heals() {
+        let mut game = Game {
+            map: Map::new_room(),
+            player: Player { x: 5, y: 10, hp: 3 },
+            exit: false,
+            visible: vec![false; 800],
+            explored: vec![false; 800],
+            view_radius: 6,
+            monsters: Vec::new(),
+            log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            potions: vec![(6, 10), (7, 10)],
+            state: GameState::Playing,
+            reset: false,
+        };
+
+        game.move_player(Direction::Right);
+
+        assert_eq!(game.player.hp, 3 + POTION_HEAL);
+        assert_eq!(game.potions, vec![(7, 10)]);
+        assert!(game.log.last().unwrap().contains("quaff"));
+    }
+
+    // Healing never exceeds PLAYER_MAX_HP: a potion picked up one point below
+    // full only grants the missing point.
+    #[test]
+    fn potion_healing_caps_at_max_hp() {
+        let mut game = Game {
+            map: Map::new_room(),
+            player: Player {
+                x: 5,
+                y: 10,
+                hp: PLAYER_MAX_HP - 1,
+            },
+            exit: false,
+            visible: vec![false; 800],
+            explored: vec![false; 800],
+            view_radius: 6,
+            monsters: Vec::new(),
+            log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            potions: vec![(6, 10)],
+            state: GameState::Playing,
+            reset: false,
+        };
+
+        game.move_player(Direction::Right);
+
+        assert_eq!(game.player.hp, PLAYER_MAX_HP);
+        assert!(game.potions.is_empty());
+    }
+
+    // At full hp the player walks over the potion without consuming it, so
+    // pickups are never wasted.
+    #[test]
+    fn full_hp_leaves_potion_on_floor() {
+        let mut game = Game {
+            map: Map::new_room(),
+            player: Player {
+                x: 5,
+                y: 10,
+                hp: PLAYER_MAX_HP,
+            },
+            exit: false,
+            visible: vec![false; 800],
+            explored: vec![false; 800],
+            view_radius: 6,
+            monsters: Vec::new(),
+            log: Vec::new(),
+            depth: 1,
+            kills: 0,
+            potions: vec![(6, 10)],
+            state: GameState::Playing,
+            reset: false,
+        };
+
+        game.move_player(Direction::Right);
+
+        assert_eq!(game.player.hp, PLAYER_MAX_HP);
+        assert_eq!(game.potions, vec![(6, 10)]);
+        assert!(game.log.is_empty());
+    }
+
+    // A fresh dungeon scatters POTIONS_PER_FLOOR potions on distinct, walkable
+    // floor tiles that are not the player start and not the stairs.
+    #[test]
+    fn dungeon_spawns_pickable_potions() {
+        for seed in 0..20u64 {
+            let (map, start, _centers, potions) = Map::new_dungeon(80, 20, Some(seed));
+            assert_eq!(potions.len(), POTIONS_PER_FLOOR);
+
+            // locate the stairs tile for exclusion
+            let stairs = (0..map.tiles.len())
+                .find(|&i| map.tiles[i] == Tile::StairsDown)
+                .map(|i| (i as u16 % map.width, i as u16 / map.width));
+
+            let mut seen = Vec::new();
+            for &(px, py) in &potions {
+                assert!(
+                    map.is_walkable(px as i32, py as i32),
+                    "seed {seed}: potion off floor"
+                );
+                assert_ne!((px, py), start, "seed {seed}: potion on player start");
+                assert_ne!(Some((px, py)), stairs, "seed {seed}: potion on stairs");
+                assert!(
+                    !seen.contains(&(px, py)),
+                    "seed {seed}: duplicate potion tile"
+                );
+                seen.push((px, py));
+            }
+        }
     }
 }
